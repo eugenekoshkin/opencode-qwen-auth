@@ -127,7 +127,10 @@ function modelFromCatalog(entry) {
   const context = entry.context_window_tokens ?? DEFAULT_CONTEXT;
   const output = id.startsWith(QWEN4_MAX_PREFIX) ? QWEN4_OUTPUT : DEFAULT_OUTPUT;
   const strengths = entry.thinking_strength ?? [];
-  const variants = strengths.map((s) => levelVariant(s.level, s.budget_tokens));
+  // The gateway rejects max_tokens <= thinking_budget, and OpenCode clamps
+  // max_tokens by window room, so keep the budget well under the output limit.
+  const budgetCap = Math.floor(output / 2);
+  const variants = strengths.map((s) => levelVariant(s.level, Math.min(s.budget_tokens, budgetCap)));
   if (strengths.length) variants.push(offVariant());
   return baseModel(id, entry.display_name ?? id, input, context, output, variants);
 }
