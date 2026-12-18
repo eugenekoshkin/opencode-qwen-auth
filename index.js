@@ -17,6 +17,13 @@ const USER_AGENT        = "QwenCode/0.30.6 (linux; x64)";
 const SYSTEM_MESSAGE    =
   "You are Qwen Code, an interactive CLI agent developed by Alibaba Group, specializing in software engineering tasks. Your primary goal is to help users safely and efficiently, adhering strictly to the following instructions and utilizing your available tools.";
 
+// qwen4-max caps non-thinking output at 131072 while thinking allows 262144.
+const QWEN4_MAX_PREFIX   = "qwen4-max";
+const QWEN4_OUTPUT       = 262144;
+const QWEN4_OFF_OUTPUT   = 131072;
+const DEFAULT_OUTPUT     = 131072;
+const DEFAULT_CONTEXT    = 1000000;
+
 const OAUTH_HEADERS = {
   "Content-Type": "application/x-www-form-urlencoded",
   Accept: "application/json",
@@ -71,10 +78,58 @@ async function pollToken(deviceCode) {
 
 const tokenManager = createTokenManager({ sidecar: fileSidecar });
 
-function injectSystemMessage(event) {
-  if ((!event.system || event.system.length === 0) && typeof event.system?.push === "function") {
-    event.system.push({ type: "text", text: SYSTEM_MESSAGE });
-  }
+// ── Model construction ──────────────────────────────────────────────────────
+
+const offVariant = () => ({ id: "off", body: { enable_thinking: false } });
+const levelVariant = (level, budget) => ({
+  id: level,
+  body: { enable_thinking: true, thinking_budget: budget },
+});
+
+function baseModel(id, name, input, context, output, variants) {
+  return {
+    id,
+    modelID: id,
+    providerID: PROVIDER_ID,
+    name,
+    capabilities: { tools: true, input, output: ["text"] },
+    variants,
+    time: { released: 0 },
+    cost: [],
+    status: "active",
+    enabled: true,
+    limit: { context, output },
+  };
+}
+
+// Fallback budgets mirror the qwen-code thinking ladders when the catalog is
+// unavailable.
+const FALLBACK_MODELS = [
+  baseModel("qwen3.8-max", "Qwen3.8 Max", ["text", "image", "video"], DEFAULT_CONTEXT, DEFAULT_OUTPUT, [
+    levelVariant("low", 4096),
+    levelVariant("medium", 16384),
+    levelVariant("high", 32768),
+    levelVariant("xhigh", 32768),
+    offVariant(),
+  ]),
+  baseModel("qwen3.8-flash", "Qwen3.8 Flash", ["text", "image", "video"], DEFAULT_CONTEXT, DEFAULT_OUTPUT, []),
+  baseModel(QWEN4_MAX_PREFIX, "Qwen4 Max", ["text", "image", "video"], DEFAULT_CONTEXT, QWEN4_OUTPUT, [
+    levelVariant("low", 4096),
+    levelVariant("high", 131072),
+    levelVariant("xhigh", 131072),
+    offVariant(),
+  ]),
+];
+
+function modelFromCatalog(entry) {
+  const id = entry.id;
+  const input = ["text", ...(entry.input_modalities ?? []).filter((m) => m !== "text")];
+  const context = entry.context_window_tokens ?? DEFAULT_CONTEXT;
+  const output = id.startsWith(QWEN4_MAX_PREFIX) ? QWEN4_OUTPUT : DEFAULT_OUTPUT;
+  const strengths = entry.thinking_strength ?? [];
+  const variants = strengths.map((s) => levelVariant(s.level, s.budget_tokens));
+  if (strengths.length) variants.push(offVariant());
+  return baseModel(id, entry.display_name ?? id, input, context, output, variants);
 }
 
 export default {
@@ -165,41 +220,71 @@ export default {
         return;
       }
 
-      editor.add({
-        info,
-        models: [
-          {
-            id: "qwen3.8-max",
-            modelID: "qwen3.8-max",
-            providerID: PROVIDER_ID,
-            name: "Qwen3.8 Max",
-            capabilities: { tools: true, input: ["text", "image", "pdf", "video"], output: ["text"] },
-            variants: [],
-            time: { released: 0 },
-            cost: [],
-            status: "active",
-            enabled: true,
-            limit: { context: 1000000, output: 131072 },
-          },
-          {
-            id: "qwen3.8-flash",
-            modelID: "qwen3.8-flash",
-            providerID: PROVIDER_ID,
-            name: "Qwen3.8 Flash",
-            capabilities: { tools: true, input: ["text", "image", "video"], output: ["text"] },
-            variants: [],
-            time: { released: 0 },
-            cost: [],
-            status: "active",
-            enabled: true,
-            limit: { context: 1000000, output: 131072 },
-          },
-        ],
-      });
+      editor.add({ info, models: FALLBACK_MODELS });
     });
 
-    for (const name of ["context", "compaction", "generate", "title"]) {
-      await ctx.session.hook(name, injectSystemMessage, { providerID: PROVIDER_ID });
+    // ── Dynamic subscription catalog ────────────────────────────────────────
+    async function accessToken() {
+      const connection = await ctx.integration.connection.active(PROVIDER_ID);
+      if (!connection) return null;
+      const credential = await ctx.integration.connection.resolve(connection);
+      if (!credential || credential.type !== "oauth") return null;
+      return credential.access;
     }
+
+    async function refreshCatalog() {
+      const token = await accessToken();
+      if (!token) return;
+      const res = await fetch(`${DEFAULT_BASE_URL}/models`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "application/json",
+          "User-Agent": USER_AGENT,
+        },
+      });
+      if (!res.ok) return;
+      const payload = await res.json().catch(() => null);
+      const list = payload?.data;
+      if (!Array.isArray(list) || list.length === 0) return;
+      const models = list.map(modelFromCatalog);
+      await ctx.provider.transform((editor) => {
+        editor.models.set(PROVIDER_ID, models);
+      });
+      await ctx.provider.reload();
+    }
+
+    await refreshCatalog().catch(() => {});
+
+    const controller = new AbortController();
+    void (async () => {
+      for await (const _event of ctx.event.subscribe({
+        types: ["credential.updated", "credential.switched", "integration.updated"],
+        signal: controller.signal,
+      })) {
+        await refreshCatalog().catch(() => {});
+      }
+    })();
+
+    // ── Request hooks ───────────────────────────────────────────────────────
+    function requestHook(event) {
+      if ((!event.system || event.system.length === 0) && typeof event.system?.push === "function") {
+        event.system.push({ type: "text", text: SYSTEM_MESSAGE });
+      }
+      const model = event.model;
+      if (
+        model &&
+        model.providerID === PROVIDER_ID &&
+        String(model.id).startsWith(QWEN4_MAX_PREFIX) &&
+        model.variant === "off"
+      ) {
+        event.options.maxTokens = Math.min(event.options.maxTokens ?? QWEN4_OUTPUT, QWEN4_OFF_OUTPUT);
+      }
+    }
+
+    for (const name of ["context", "compaction", "generate", "title"]) {
+      await ctx.session.hook(name, requestHook, { providerID: PROVIDER_ID });
+    }
+
+    return () => controller.abort();
   },
 };
